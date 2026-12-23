@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Проверка демо-сайта: ошибки консоли, битые ссылки/картинки, горизонтальный
+скролл, вес файлов; --shots = скриншоты каждого экрана (desktop 1440, mobile 390);
+--video = видео прокрутки главной (для critic).
+
+Нужно один раз:  pip3 install playwright && python3 -m playwright install chromium
+"""
+import argparse, functools, http.server, sys, threading
+from pathlib import Path
+
+def serve(root: Path) -> int:
+    h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
+    h.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv.server_address[1]
+
+def main() -> int:
+    ap = argparse.ArgumentParser(); ap.add_argument("site"); ap.add_argument("--shots", action="store_true")
+    ap.add_argument("--video", action="store_true"); a = ap.parse_args()
+    root = Path(a.site).resolve(); out = root / "_review"; out.mkdir(exist_ok=True)
+    problems = []
+    for f in root.rglob("*"):
+        if f.is_file() and "_review" not in f.parts:
+            kb = f.stat().st_size / 1024
+            lim = 2100 if f.suffix == ".mp4" else (400 if f.suffix in {".webp", ".jpg", ".png"} else 900)
+            if kb > lim: problems.append(f"тяжёлый файл {f.relative_to(root)} {kb:.0f} КБ")
+    from playwright.sync_api import sync_playwright
+    port = serve(root); base = f"http://127.0.0.1:{port}/"
+    pages = sorted(p.name for p in root.glob("*.html"))
+    with sync_playwright() as pw:
+        br = pw.chromium.launch(args=["--use-gl=swiftshader", "--enable-webgl"])
+        for label, vp, mobile in (("desktop", {"width": 1440, "height": 900}, False), ("mobile", {"width": 390, "height": 844}, True)):
+            ctx = br.new_context(viewport=vp, is_mobile=mobile, has_touch=mobile,
+                                 record_video_dir=str(out) if (a.video and label == "desktop") else None,
+                                 record_video_size=vp if a.video else None)
+            for name in pages:
+                pg = ctx.new_page(); errs = []
+                pg.on("pageerror", lambda e, errs=errs: errs.append(str(e)))
+                pg.on("console", lambda m, errs=errs: m.type == "error" and errs.append(m.text))
+                pg.on("response", lambda r, errs=errs: r.status >= 400 and errs.append(f"{r.status} {r.url}"))
+                pg.goto(base + name, wait_until="networkidle"); pg.wait_for_timeout(1200)
+                h = pg.evaluate("document.documentElement.scrollHeight")
+                if pg.evaluate("document.documentElement.scrollWidth > innerWidth + 1"):
+                    problems.append(f"{label} {name}: горизонтальный скролл")
+                y, i = 0, 0
+                step = vp["height"] * (0.5 if (a.video and name == "index.html" and label == "desktop") else 1)
+                while y < h and i < 60:
+                    pg.mouse.wheel(0, step) if not mobile else pg.evaluate(f"scrollTo(0,{y})")
+                    pg.wait_for_timeout(450)
+                    if a.shots: pg.screenshot(path=str(out / f"{label}-{name[:-5]}-{i:02d}.png"))
+                    y += step; i += 1
+                    h = pg.evaluate("document.documentElement.scrollHeight")
+                problems += [f"{label} {name}: {e}" for e in errs]
+                pg.close()
+            ctx.close()
+        br.close()
+    print("\n".join(problems) or "OK: проблем не найдено")
+    if a.shots or a.video: print(f"Скриншоты/видео: {out}")
+    return 1 if problems else 0
+
+if __name__ == "__main__":
+    sys.exit(main())
